@@ -34,6 +34,7 @@ const at = (...parts) => path.join(ROOT, ...parts);
 
 /** Folders whose packages (package-lock.json) the tests need. */
 const NPM_DIRS = [
+  '.',
   'tests/fixtures/apps/basic',
   'tests/fixtures/apps/basic/rayfin/functions',
   'tests/fixtures/apps/connectors',

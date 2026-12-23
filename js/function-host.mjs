@@ -428,6 +428,7 @@ const idleWaiters = [];
 /** When the drain ends, in-flight invocations or not; a later, shorter shutdown brings it forward. */
 let drainDeadline = Infinity;
 let drainTimer;
+let connectorProvider;
 
 function endDrain() {
   for (const resolve of idleWaiters.splice(0)) resolve();
@@ -467,7 +468,10 @@ function shutdown(code, drainMs) {
     clearTimeout(drainTimer);
     try {
       await Promise.race([
-        runHooks('appTerminate', { hookData: appHookData, appHookData }),
+        Promise.all([
+          runHooks('appTerminate', { hookData: appHookData, appHookData }),
+          connectorProvider?.close(),
+        ]),
         new Promise((resolve) => setTimeout(resolve, 2000)),
       ]);
     } catch (error) {
@@ -564,6 +568,14 @@ async function main() {
   const entry = index >= 0 ? process.argv[index + 1] : undefined;
   try {
     if (!entry) throw new Error('function-host.mjs needs --entry <file>.');
+    const providerPath = process.env.RAYFIN_LOCAL_CONNECTOR_PROVIDER_MODULE;
+    if (providerPath) {
+      if (process.env.NODE_ENV === 'production' || !path.isAbsolute(providerPath)) {
+        throw new Error('The local connector provider requires a non-production host and an absolute module path.');
+      }
+      const provider = await import(pathToFileURL(providerPath).href);
+      connectorProvider = await provider.install();
+    }
     await loadEntryPoint(entry);
     await runHooks('appStart', { hookData: appHookData, appHookData, functionAppDirectory });
     const capabilities = programmingModel ? await programmingModel.getCapabilities({}) : {};
@@ -574,6 +586,7 @@ async function main() {
     }
     indexingLocked = true;
   } catch (error) {
+    await connectorProvider?.close();
     announce('load-error', describeError(error, ANNOUNCED_TEXT_MAX));
     exitAfterFlush(1);
     return;

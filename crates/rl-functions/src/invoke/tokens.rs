@@ -6,8 +6,10 @@ use std::{
     time::Duration,
 };
 
-use rl_tokens::{Audience, TokenError, TokenSource};
+use rl_tokens::{TokenError, TokenSource};
 use tokio::{sync::watch, time::Instant};
+
+use crate::audience::TokenRequest;
 
 /// How long minting one token may take; the function then runs without it.
 const MINT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -23,19 +25,22 @@ const WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// (reading it in the function throws), with a warning.
 pub(super) async fn mint(
     source: &dyn TokenSource,
-    audiences: &[Audience],
+    audiences: &[TokenRequest],
     function: &str,
     fetches: &TokenFetches,
-) -> Vec<(Audience, String)> {
-    let tokens = audiences
-        .iter()
-        .map(|&audience| async move { (audience, fetches.token(source, audience).await) });
+) -> Vec<(TokenRequest, String)> {
+    let tokens = audiences.iter().map(|audience| async move {
+        (
+            audience.clone(),
+            fetches.token(source, &audience.scope).await,
+        )
+    });
     let mut minted = Vec::with_capacity(audiences.len());
     for (audience, result) in futures_util::future::join_all(tokens).await {
         match result {
             Ok(token) => minted.push((audience, token)),
             Err(error) => {
-                if fetches.should_warn(audience, Instant::now()) {
+                if fetches.should_warn(&audience.scope, Instant::now()) {
                     let hint = error
                         .hint
                         .as_deref()
@@ -43,13 +48,13 @@ pub(super) async fn mint(
                         .unwrap_or_default();
                     tracing::warn!(
                         "function '{function}' runs without ctx.Tokens.{}: {}.{hint}",
-                        audience.udf_name(),
+                        audience.key,
                         error.message.trim_end_matches('.'),
                     );
                 } else {
                     tracing::debug!(
                         "function '{function}' runs without ctx.Tokens.{}: {}",
-                        audience.udf_name(),
+                        audience.key,
                         error.message
                     );
                 }
@@ -63,7 +68,7 @@ pub(super) async fn mint(
 /// [`FAILURE_TTL`] after one failed.
 #[derive(Default)]
 pub(super) struct TokenFetches {
-    audiences: Mutex<HashMap<Audience, AudienceFetches>>,
+    audiences: Mutex<HashMap<String, AudienceFetches>>,
 }
 
 #[derive(Default)]
@@ -87,13 +92,13 @@ enum Next<'a> {
 /// The fetch in flight for an audience; it ends, waking those waiting for it, when dropped.
 struct Fetch<'a> {
     fetches: &'a TokenFetches,
-    audience: Audience,
+    scope: String,
     _done: watch::Sender<()>,
 }
 
 impl Drop for Fetch<'_> {
     fn drop(&mut self) {
-        if let Some(state) = self.fetches.lock().get_mut(&self.audience) {
+        if let Some(state) = self.fetches.lock().get_mut(&self.scope) {
             state.in_flight = None;
         }
     }
@@ -104,14 +109,9 @@ impl TokenFetches {
     /// [`FAILURE_TTL`] ago is returned again; while another invocation fetches it, this one shares
     /// that fetch (which [`MINT_TIMEOUT`] bounds): the first calls of a page often run together,
     /// and a token from the Azure CLI takes seconds.
-    async fn token(
-        &self,
-        source: &dyn TokenSource,
-        audience: Audience,
-    ) -> Result<String, TokenError> {
-        let scope = audience.default_scope();
+    async fn token(&self, source: &dyn TokenSource, scope: &str) -> Result<String, TokenError> {
         loop {
-            let mut in_flight = match self.next(audience, Instant::now()) {
+            let mut in_flight = match self.next(scope, Instant::now()) {
                 Next::Fail(error) => return Err(error),
                 Next::Wait(in_flight) => in_flight,
                 Next::Fetch(fetch) => {
@@ -125,7 +125,7 @@ impl TokenFetches {
                         }),
                     };
                     let failure = result.as_ref().err().map(|e| (Instant::now(), e.clone()));
-                    if let Some(state) = self.lock().get_mut(&audience) {
+                    if let Some(state) = self.lock().get_mut(scope) {
                         state.failure = failure;
                     }
                     drop(fetch);
@@ -138,9 +138,9 @@ impl TokenFetches {
         }
     }
 
-    fn next(&self, audience: Audience, now: Instant) -> Next<'_> {
+    fn next(&self, scope: &str, now: Instant) -> Next<'_> {
         let mut audiences = self.lock();
-        let state = audiences.entry(audience).or_default();
+        let state = audiences.entry(scope.into()).or_default();
         if let Some((failed, error)) = &state.failure
             && now.saturating_duration_since(*failed) < FAILURE_TTL
         {
@@ -153,15 +153,15 @@ impl TokenFetches {
         state.in_flight = Some(in_flight);
         Next::Fetch(Fetch {
             fetches: self,
-            audience,
+            scope: scope.into(),
             _done: done,
         })
     }
 
     /// Whether a failure for `audience` at `now` is reported: the first one, then one a minute.
-    fn should_warn(&self, audience: Audience, now: Instant) -> bool {
+    fn should_warn(&self, scope: &str, now: Instant) -> bool {
         let mut audiences = self.lock();
-        let warned = &mut audiences.entry(audience).or_default().warned;
+        let warned = &mut audiences.entry(scope.into()).or_default().warned;
         match *warned {
             Some(at) if now.saturating_duration_since(at) < WARN_INTERVAL => false,
             _ => {
@@ -171,7 +171,7 @@ impl TokenFetches {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<Audience, AudienceFetches>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, AudienceFetches>> {
         self.audiences
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -183,7 +183,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures_util::future::BoxFuture;
-    use rl_tokens::AccessToken;
+    use rl_tokens::{AccessToken, Audience};
 
     use super::*;
 
@@ -224,18 +224,27 @@ mod tests {
     fn failures_are_reported_once_a_minute_per_audience() {
         let fetches = TokenFetches::default();
         let start = Instant::now();
-        assert!(fetches.should_warn(Audience::Ado, start));
-        assert!(!fetches.should_warn(Audience::Ado, start + Duration::from_secs(59)));
-        assert!(fetches.should_warn(Audience::Fabric, start + Duration::from_secs(1)));
-        assert!(fetches.should_warn(Audience::Ado, start + WARN_INTERVAL));
-        assert!(!fetches.should_warn(Audience::Ado, start + Duration::from_secs(61)));
+        assert!(fetches.should_warn(Audience::Ado.default_scope(), start));
+        assert!(!fetches.should_warn(
+            Audience::Ado.default_scope(),
+            start + Duration::from_secs(59)
+        ));
+        assert!(fetches.should_warn(
+            Audience::Fabric.default_scope(),
+            start + Duration::from_secs(1)
+        ));
+        assert!(fetches.should_warn(Audience::Ado.default_scope(), start + WARN_INTERVAL));
+        assert!(!fetches.should_warn(
+            Audience::Ado.default_scope(),
+            start + Duration::from_secs(61)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_fetch_is_not_tried_again_for_a_while() {
         let source = Failing::new(Duration::from_secs(1));
         let fetches = TokenFetches::default();
-        let audiences = [Audience::Fabric];
+        let audiences = [Audience::Fabric.into()];
         assert!(mint(&source, &audiences, "f", &fetches).await.is_empty());
         tokio::time::sleep(FAILURE_TTL - Duration::from_secs(2)).await;
         assert!(mint(&source, &audiences, "f", &fetches).await.is_empty());
@@ -247,10 +256,24 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn failures_are_shared_by_scope_not_by_binding_key() {
+        let source = Failing::new(Duration::from_secs(1));
+        let fetches = TokenFetches::default();
+        let requests = [
+            TokenRequest::custom("https://apihub.azure.com").unwrap(),
+            TokenRequest::custom("https://apihub.azure.com/").unwrap(),
+            Audience::Fabric.into(),
+        ];
+        assert!(mint(&source, &requests, "mixed", &fetches).await.is_empty());
+        assert!(mint(&source, &requests, "mixed", &fetches).await.is_empty());
+        assert_eq!(source.fetches(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn invocations_share_a_fetch_in_flight() {
         let source = Failing::new(MINT_TIMEOUT / 2);
         let fetches = TokenFetches::default();
-        let audiences = [Audience::Fabric];
+        let audiences = [TokenRequest::custom("https://apihub.azure.com").unwrap()];
         let first = mint(&source, &audiences, "first", &fetches);
         let second = async {
             tokio::time::sleep(Duration::from_millis(10)).await;

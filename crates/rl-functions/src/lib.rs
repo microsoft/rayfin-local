@@ -1,5 +1,7 @@
 //! Rayfin functions, run locally on the app's own `@microsoft/fabric-user-data-functions` code.
 
+/// Declared Functions token audiences and scopes.
+pub mod audience;
 /// Building the functions package (`services.functions.buildCommand`, `build:watch`).
 pub mod builder;
 /// The Node function host (`js/function-host.mjs`) and its lifecycle.

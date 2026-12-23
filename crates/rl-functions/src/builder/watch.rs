@@ -36,8 +36,7 @@ pub enum WatchEvent {
     /// [`metadata::ensure_fresh`](crate::metadata::ensure_fresh), since the UDF package reads
     /// `runtimemetadata.json` when it starts.
     OutputChanged,
-    /// A TypeScript source, `package.json` or `tsconfig*.json` changed: `runtimemetadata.json`
-    /// may be stale.
+    /// A source or configuration changed: runtime metadata and frontend contracts may be stale.
     SourceChanged,
     /// The build command, run again after source changes ([`WatchMode::Rebuild`]), finished:
     /// `ok` when it succeeded.
@@ -52,8 +51,8 @@ pub enum WatchEvent {
 pub enum WatchMode {
     /// The package's `build:watch` script runs.
     Script,
-    /// The package has no `build:watch` script: the build command runs again when the sources
-    /// change.
+    /// No `build:watch` script, or shared contracts need generation before compilation:
+    /// the build command runs again when the sources change.
     Rebuild,
 }
 
@@ -62,7 +61,9 @@ pub struct FunctionsWatch {
     events: mpsc::Receiver<WatchEvent>,
     mode: WatchMode,
     output_dirs: Vec<PathBuf>,
-    _watcher: notify::RecommendedWatcher,
+    watcher: notify::RecommendedWatcher,
+    contracts: Option<crate::metadata::contracts::ContractsConfig>,
+    referenced_dirs: Vec<PathBuf>,
     tasks: Vec<JoinHandle<()>>,
     script: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
@@ -71,12 +72,41 @@ impl FunctionsWatch {
     /// The next change. Bursts of changes make one event, about 300 ms after the last change
     /// (at most 2 s after the first).
     pub async fn next(&mut self) -> Option<WatchEvent> {
-        self.events.recv().await
+        let event = self.events.recv().await;
+        if matches!(event, Some(WatchEvent::Rebuilt { ok: true })) {
+            self.watch_references();
+        }
+        event
     }
 
     /// A change that is already waiting, if any.
     pub fn try_next(&mut self) -> Option<WatchEvent> {
-        self.events.try_recv().ok()
+        let event = self.events.try_recv().ok();
+        if matches!(event, Some(WatchEvent::Rebuilt { ok: true })) {
+            self.watch_references();
+        }
+        event
+    }
+
+    fn watch_references(&mut self) {
+        let inputs = self
+            .contracts
+            .as_ref()
+            .map(|config| config.inputs())
+            .unwrap_or_default();
+        for input in inputs {
+            if let Some(parent) = input.parent()
+                && parent.is_dir()
+                && !self.referenced_dirs.iter().any(|dir| dir == parent)
+            {
+                match self.watcher.watch(parent, RecursiveMode::NonRecursive) {
+                    Ok(()) => self.referenced_dirs.push(parent.to_owned()),
+                    Err(error) => {
+                        tracing::warn!("could not watch a Functions contract input: {error}")
+                    }
+                }
+            }
+        }
     }
 
     pub fn mode(&self) -> WatchMode {
@@ -118,15 +148,16 @@ impl fmt::Debug for FunctionsWatch {
 }
 
 /// Starts watching the functions package (after a [`build`](super::build)): `npm run
-/// build:watch` when the package has that script, else the build command whenever the sources
-/// change. Must be called within a Tokio runtime.
+/// build:watch` when the package has that script and no shared generator, else contract
+/// generation followed by the build command whenever inputs change. Must run within Tokio.
 pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
     let root = normalize(
         &std::path::absolute(&config.functions_dir)
             .unwrap_or_else(|_| config.functions_dir.clone()),
     );
     let package = Package::read(&root)?;
-    let mode = if package.script(BUILD_WATCH_SCRIPT).is_some() {
+    // Contract generation must finish before the compiler sees a source edit.
+    let mode = if config.contracts.is_none() && package.script(BUILD_WATCH_SCRIPT).is_some() {
         WatchMode::Script
     } else {
         WatchMode::Rebuild
@@ -141,7 +172,18 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
     let src = root.join("src");
 
     let (changes, changes_rx) = mpsc::unbounded_channel();
-    let paths = WatchPaths::new(&root, &src, &output_dirs);
+    let mut paths = WatchPaths::new(&root, &src, &output_dirs);
+    let project_root = config
+        .contracts
+        .as_ref()
+        .map(|_| crate::metadata::contracts::project_root(&root));
+    paths.project_roots = project_root.as_deref().map(path_forms).unwrap_or_default();
+    paths.contracts = config.contracts.clone();
+    let referenced = config
+        .contracts
+        .as_ref()
+        .map(|config| config.inputs())
+        .unwrap_or_default();
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
             Ok(event) if is_change(&event.kind) => {
@@ -175,6 +217,22 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
         add_watch(&mut watched, &src, RecursiveMode::Recursive);
     }
     add_watch(&mut watched, &root, RecursiveMode::NonRecursive);
+    if let Some(project_root) = &project_root {
+        add_watch(&mut watched, project_root, RecursiveMode::Recursive);
+        // The project watch already covers the functions directory.
+        if project_root == &root
+            && let Some((_, mode)) = watched.iter_mut().find(|(dir, _)| dir == &root)
+        {
+            *mode = RecursiveMode::Recursive;
+        }
+        for input in &referenced {
+            if let Some(parent) = input.parent()
+                && parent.is_dir()
+            {
+                add_watch(&mut watched, parent, RecursiveMode::NonRecursive);
+            }
+        }
+    }
     for (dir, mode) in &watched {
         watcher
             .watch(dir, *mode)
@@ -223,11 +281,17 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
         (stop, supervisor)
     });
 
+    let referenced_dirs = referenced
+        .iter()
+        .filter_map(|path| path.parent().map(Path::to_owned))
+        .collect();
     Ok(FunctionsWatch {
         events,
         mode,
         output_dirs,
-        _watcher: watcher,
+        watcher,
+        contracts: config.contracts.clone(),
+        referenced_dirs,
         tasks,
         script,
     })
@@ -256,6 +320,9 @@ fn is_change(kind: &EventKind) -> bool {
 /// The watched folders, each as configured and canonicalized (macOS reports real paths).
 #[derive(Clone)]
 struct WatchPaths {
+    project_roots: Vec<PathBuf>,
+    contracts: Option<crate::metadata::contracts::ContractsConfig>,
+    generated: Vec<PathBuf>,
     roots: Vec<PathBuf>,
     srcs: Vec<PathBuf>,
     /// Output folders, and whether their subfolders count.
@@ -264,23 +331,27 @@ struct WatchPaths {
 
 impl WatchPaths {
     fn new(root: &Path, src: &Path, output_dirs: &[PathBuf]) -> Self {
-        let forms = |path: &Path| {
-            let mut forms = vec![path.to_owned()];
-            if let Ok(canonical) = fs::canonicalize(path)
-                && canonical != path
-            {
-                forms.push(canonical);
-            }
-            forms
-        };
         Self {
-            roots: forms(root),
-            srcs: forms(src),
+            project_roots: Vec::new(),
+            contracts: None,
+            generated: path_forms(src)
+                .into_iter()
+                .flat_map(|src| [src.join("types.ts"), src.join("secrets.generated.ts")])
+                .chain(
+                    path_forms(root)
+                        .into_iter()
+                        .map(|root| root.join("runtimemetadata.json")),
+                )
+                .collect(),
+            roots: path_forms(root),
+            srcs: path_forms(src),
             outputs: output_dirs
                 .iter()
                 .flat_map(|dir| {
                     let recursive = dir != root;
-                    forms(dir).into_iter().map(move |form| (form, recursive))
+                    path_forms(dir)
+                        .into_iter()
+                        .map(move |form| (form, recursive))
                 })
                 .collect(),
         }
@@ -288,6 +359,9 @@ impl WatchPaths {
 
     /// Whether a changed path is compiled output, and whether it is an input of the metadata.
     fn classify(&self, path: &Path) -> (bool, bool) {
+        if self.generated.iter().any(|generated| generated == path) {
+            return (false, false);
+        }
         // An output folder's own events are not output (see below), even once it is gone: the
         // files in it report their removal themselves.
         let in_output = self.outputs.iter().any(|(dir, recursive)| {
@@ -309,9 +383,33 @@ impl WatchPaths {
         let typescript_source = in_src && is_typescript(path);
         // A folder's own events (its timestamp changes with its entries) are not output; the
         // files in it report their changes themselves.
-        let output = in_output && !typescript_source && !is_ignored_output(path) && !path.is_dir();
+        let output = in_output
+            && !typescript_source
+            && !is_ignored_output(path)
+            && !matches!(
+                file_name(path).as_str(),
+                "types.js" | "secrets.generated.js"
+            )
+            && !path.is_dir();
         // Declarations emitted next to the sources are output, not sources.
-        let source = (typescript_source && !(in_output && is_declaration(path)))
+        let contract_input = self.project_roots.iter().any(|root| {
+            path.strip_prefix(root).is_ok_and(|relative| {
+                !relative.components().any(|component| {
+                    matches!(
+                        component.as_os_str().to_str(),
+                        Some("node_modules" | ".rayfin-local" | ".git" | "dist" | "build")
+                    )
+                }) && !in_output
+                    && (is_package_config(&file_name(path))
+                        || relative == Path::new("rayfin/rayfin.yml"))
+            })
+        });
+        let source = self
+            .contracts
+            .as_ref()
+            .is_some_and(|config| config.inputs().iter().any(|input| input == path))
+            || contract_input
+            || (typescript_source && !(in_output && is_declaration(path)))
             || (path
                 .parent()
                 .is_some_and(|parent| self.roots.iter().any(|root| root == parent))
@@ -320,6 +418,16 @@ impl WatchPaths {
                     .is_some_and(|name| is_package_config(&name.to_string_lossy())));
         (output, source)
     }
+}
+
+fn path_forms(path: &Path) -> Vec<PathBuf> {
+    let mut forms = vec![path.to_owned()];
+    if let Ok(canonical) = fs::canonicalize(path)
+        && canonical != path
+    {
+        forms.push(canonical);
+    }
+    forms
 }
 
 fn file_name(path: &Path) -> String {
@@ -338,7 +446,10 @@ fn is_declaration(path: &Path) -> bool {
 /// Build artifacts that do not change what runs: build info, source maps and declarations.
 fn is_ignored_output(path: &Path) -> bool {
     let name = file_name(path);
-    name.ends_with(".tsbuildinfo") || name.ends_with(".map") || is_declaration(path)
+    name.ends_with(".tsbuildinfo")
+        || name.ends_with(".map")
+        || name.ends_with(".tmp")
+        || is_declaration(path)
 }
 
 /// Changes of one kind not yet reported.
@@ -484,6 +595,10 @@ mod tests {
             ("dist/src/function_app.d.ts", (false, false)),
             ("dist/tsconfig.tsbuildinfo", (false, false)),
             ("src/function_app.ts", (false, true)),
+            ("src/types.ts", (false, false)),
+            ("src/secrets.generated.ts", (false, false)),
+            ("dist/src/types.js", (false, false)),
+            ("dist/src/secrets.generated.js", (false, false)),
             ("src/nested/extra.mts", (false, true)),
             ("src/notes.md", (false, false)),
             ("src/node_modules/x/index.ts", (false, false)),
@@ -511,6 +626,44 @@ mod tests {
         let flat = WatchPaths::new(root, &src, &[root.to_owned()]);
         assert_eq!(classify(&flat, "index.js"), (true, false));
         assert_eq!(classify(&flat, "lib/helper.js"), (false, false));
+    }
+
+    #[test]
+    fn shared_contracts_watch_app_types_configs_and_secret_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let root = project.join("rayfin").join("functions");
+        let src = root.join("src");
+        let mut paths = WatchPaths::new(&root, &src, &[root.join("dist")]);
+        paths.project_roots = path_forms(project);
+        for relative in [
+            "rayfin/functions/src/input.ts",
+            "rayfin/functions/src/secrets.d.ts",
+            "tsconfig.base.json",
+            "rayfin/rayfin.yml",
+        ] {
+            assert_eq!(
+                paths.classify(&project.join(relative)),
+                (false, true),
+                "{relative}"
+            );
+        }
+        for relative in [
+            "node_modules/package/index.ts",
+            ".rayfin-local/cache/helper.ts",
+            "rayfin/functions/src/types.ts",
+            "rayfin/functions/src/secrets.generated.ts",
+            "rayfin/functions/dist/src/types.js",
+            "rayfin/functions/runtimemetadata.json",
+            "rayfin/.env",
+            "frontend/client.ts",
+        ] {
+            assert_eq!(
+                paths.classify(&project.join(relative)),
+                (false, false),
+                "{relative}"
+            );
+        }
     }
 
     #[tokio::test]

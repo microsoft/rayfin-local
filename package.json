@@ -1,0 +1,26 @@
+{
+  "name": "@microsoft/rayfin-local-worktree-build",
+  "version": "0.3.4",
+  "description": "Build tooling for the combined Rayfin Local native runtime and connector bridge package",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    "./_internal/connector-bridge": "./js/poc-connector-bridge.mjs"
+  },
+  "files": [
+    "js/poc-connector-bridge.mjs",
+    "js/README.md"
+  ],
+  "scripts": {
+    "test": "node --test js/test/poc-connector-bridge.test.mjs js/test/connector-package.test.mjs",
+    "pack:local": "node scripts/pack-npm.mjs",
+    "prepack": "node scripts/pack-npm.mjs --require-native-package"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

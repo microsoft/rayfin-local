@@ -41,6 +41,8 @@ Each service has a local stand-in:
 | `cargo test --workspace` | All Rust tests. |
 | `node scripts/check.mjs` | Everything CI checks: lint, Rust and JS tests in strict mode, the browser e2e suites. |
 | `node scripts/check.mjs rust js e2e` | Just those steps (`--help` lists them). |
+| `npm ci --ignore-scripts` / `npm test` | Install the npm package's `ws` dependency; test the bridge and combined packed-package resolution without starting a sample. |
+| `npm run pack:local -- --base-package <installed-package> --binary <source-built-executable> --destination target` | Package the exact-version released Node wrappers, source-built native executable and bridge together; see `js/README.md`. |
 | `cargo clippy -p <crate> --all-targets -- -D warnings` | Lint one crate (CI lints the workspace with `-D warnings`). |
 | `cargo fmt -p <crate>` / `cargo fmt --all --check` | Format (100 columns). |
 | `cargo run -p rayfin-local -- serve -C <project>` | Run against a project. |
@@ -101,5 +103,11 @@ Never modify files in it, except generated artifacts that `rayfin dev` would als
 - **Tests:** focused tests for the behavior you add.
   Unit tests sit next to the code (`#[cfg(test)]`); integration tests go in `crates/<crate>/tests/`.
   Never test constants or framework behavior.
+- **Functions contracts:** use the app-installed `@microsoft/rayfin-tools-common/_internal/services/functions/node` `generateFunctionsContracts` export before compilation.
+  Common owns generation, dependency discovery and artifact rollback; the Local bridge only resolves/calls it and sanitizes errors.
+  Use the starter's `build:compile` script when available and no explicit build command is configured.
+  The existing watcher owns rebuilds; do not introduce a second dev host or CLI generator fallback.
+  Older apps retain legacy runtime metadata with an explicit missing-contract warning.
+- **Connector provider package:** the combined `@microsoft/rayfin-local` runtime adds `/_internal/connector-bridge` and owns `ws`, preserving the released Node root/server/binary exports and bundling an explicitly supplied source-built executable. The root manifest is private build tooling; direct packing is rejected to avoid JS-only replacement runtimes. Resolve the bridge subpath from the app and pass its absolute path through the existing explicit provider hook; never point new apps at a source checkout or CMR's dependency store. The provider remains local-only, rejects production, and composes an external runtime without owning connector HTTP execution. See `js/README.md`; native signed release archives are unchanged.
 - **Comments:** only for non-obvious reasoning.
 - **Git:** do not commit; the coordinator commits at milestones.

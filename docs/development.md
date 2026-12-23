@@ -36,6 +36,35 @@ It uses explicit auth adapters and service factories and pins the SDK and worker
 
 `-v` shows rayfin-local's debug logs, and `RUST_LOG` (for example `rl_graphql=trace`) replaces the default filters.
 
+### Functions frontend contracts
+
+When the app or its Functions package installs a version of `@microsoft/rayfin-tools-common` exporting `generateFunctionsContracts` from `/_internal/services/functions/node`, rayfin-local calls it before the first compile and each source rebuild.
+This generates `src/types.ts`, `src/secrets.generated.ts` and `runtimemetadata.json` without installing or invoking the Rayfin CLI.
+The existing Functions watcher handles source changes, app-local referenced TypeScript/configuration, TypeScript-resolved external inputs and `rayfin/rayfin.yml` secret declarations.
+For these apps it runs the build command after generation instead of starting `build:watch`, so compilation cannot race missing secret typings.
+Without an explicit `services.functions.buildCommand`, it uses `npm run build:compile` when that script exists; otherwise it retains `npm run build`.
+The shared starter's standalone `build` generates and compiles, while `build:compile` lets Local avoid generating twice.
+Generated contracts, declarations and their compiled JavaScript do not request another rebuild or host restart.
+Common owns compiler-input discovery and preservation of all generated artifacts, including optional auth-claims files; Local does not parse TypeScript or maintain a second rollback implementation.
+Generation failures report a sanitized diagnostic and prevent that rebuild; restoration failures explicitly require repairing the generated files.
+Save a source file after fixing the source or dependencies to retry.
+The installed Functions worker owns shared metadata schema compatibility at startup and reload; the legacy SDK 1.36/2.0 metadata validator does not constrain shared-generated schemas.
+Older apps without this export retain the existing build/watch and runtime-metadata behavior, with an explicit warning that frontend contracts are not generated.
+
+### Functions custom audience tokens
+
+Local reads generic `FabricItem` bindings registered by the app's installed Functions worker.
+Alongside built-in `audienceType` bindings (including their `audienceScope` overrides), it accepts
+custom `audience` application IDs or `https://` / `api://` resources.
+Custom resources must not contain credentials, query strings, fragments, wildcards or `/.default`;
+Local appends `/.default` once when requesting a token through its existing developer token source.
+The token is delivered under the registered binding name and the exact audience resource key.
+Invalid or unsupported declarations warn and get no token; failed acquisition retains the existing
+timeout, shared-fetch and retry-backoff behavior.
+These are the signed-in developer's tokens, unlike Fabric's deployed custom-audience item identity:
+the developer must have consent/access to the resource (for Azure CLI, run `az login` in its tenant).
+There is no endpoint for minting caller-supplied audiences.
+
 ## Lint and format
 
 CI runs these on every push to `main` and every pull request, with Rust 1.96.0:

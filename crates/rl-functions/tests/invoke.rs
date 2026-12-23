@@ -489,6 +489,60 @@ async fn functions_get_the_caller_secrets_and_tokens() {
 }
 
 #[tokio::test]
+async fn declared_custom_audiences_are_minted_and_injected_alongside_builtin_tokens() {
+    let package = PackageCopy::of(fixture());
+    // Register the newer worker's wire contract directly: the version-locked fixture worker
+    // predates custom audiences, but its Azure Functions host supports generic input bindings.
+    package.edit("src/function_app.ts", |source| {
+        format!(
+            r#"{source}
+import {{ input }} from '@azure/functions';
+const customInputs = [
+  input.generic({{ type: 'FabricItem', audience: 'https://apihub.azure.com',
+    argName: '__generic_custom_0' }}),
+  input.generic({{ type: 'FabricItem', audienceType: 'Fabric',
+    audienceScope: 'https://fabric.microsoft.com/custom-scope', argName: '__generic_Fabric' }}),
+  input.generic({{ type: 'FabricItem', audience: 'https://apihub.azure.com/.default',
+    argName: '__generic_custom_1' }}),
+];
+app.http('customTokens', {{
+  methods: ['POST'], authLevel: 'anonymous', extraInputs: customInputs,
+  handler: async (_request, context) => {{
+    const read = (index: number, key: string) => {{
+      const value = context.extraInputs.get(customInputs[index]) as
+        {{ Endpoints?: Record<string, {{ AccessToken?: string }}> }} | undefined;
+      return value?.Endpoints?.[key]?.AccessToken?.length ?? 0;
+    }};
+    return {{ jsonBody: {{ status: 'Succeeded', output: {{
+      custom: read(0, 'https://apihub.azure.com'),
+      builtin: read(1, 'Fabric'),
+      invalid: read(2, 'https://apihub.azure.com/.default'),
+    }} }} }};
+  }},
+}});
+"#
+        )
+    });
+    let tokens = Arc::new(Tokens::default());
+    let service = start(package.config().await, tokens.clone()).await;
+    let reply = invoke(&service.router(), "customTokens", json!({})).await;
+    assert_eq!(
+        reply.output(),
+        json!({"custom": 23, "builtin": 23, "invalid": 0})
+    );
+    let mut requested = tokens.requested.lock().unwrap().clone();
+    requested.sort();
+    assert_eq!(
+        requested,
+        [
+            "https://apihub.azure.com/.default",
+            "https://fabric.microsoft.com/custom-scope",
+        ]
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn new_secret_values_replace_only_the_host() {
     let states = Arc::new(Mutex::new(Vec::new()));
     let mut config = fixture_config().await;
@@ -658,6 +712,94 @@ async fn rebuilt_functions_are_reloaded() {
             .await
             .is_ok(),
         "the reloaded host has no inspector on port {inspector}"
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn shared_contracts_reload_with_metadata_owned_by_the_installed_worker() {
+    let package = PackageCopy::of(fixture());
+    let modules = package.path.join("node_modules");
+    #[cfg(windows)]
+    std::fs::remove_dir(&modules).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for name in [".bin", "@azure", "@types", "typescript"] {
+        let target = fixture().join("node_modules").join(name);
+        if target.is_dir() {
+            link_dir(&target, &modules.join(name));
+        }
+    }
+    let generator = modules.join("@microsoft/rayfin-tools-common");
+    std::fs::create_dir_all(&generator).unwrap();
+    std::fs::write(
+        generator.join("package.json"),
+        r#"{"type":"module","exports":{"./_internal/services/functions/node":"./generator.mjs"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        generator.join("generator.mjs"),
+        r#"
+import fs from 'node:fs/promises';
+import path from 'node:path';
+export async function generateFunctionsContracts(dir) {
+    const source = await fs.readFile(path.join(dir, 'src/function_app.ts'), 'utf8');
+    const name = source.match(/app\.http\('([^']+)'/)[1];
+    await fs.writeFile(path.join(dir, 'src/types.ts'), `export type FunctionName = '${name}';`);
+    await fs.writeFile(path.join(dir, 'src/secrets.generated.ts'), 'export {};');
+    await fs.writeFile(path.join(dir, 'runtimemetadata.json'), JSON.stringify({
+        schemaVersion: '4.0',
+        functions: [{ functionName: name, delegateParameters: [], contextAudiences: [], capabilities: [] }],
+    }));
+    return { inputs: [path.join(dir, 'src/function_app.ts')], artifacts: [] };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.path.join("src/function_app.ts"),
+        r#"
+import { app } from '@azure/functions';
+app.http('helloWorld', {
+    methods: ['POST'],
+    handler: async request => {
+        const { salutation } = await request.json() as { salutation: string };
+        return { jsonBody: { status: 'Succeeded', output: `${salutation} before` } };
+    },
+});
+"#,
+    )
+    .unwrap();
+    let service = start(package.config().await, Arc::default()).await;
+    let router = service.router();
+    assert_eq!(
+        invoke(&router, "helloWorld", json!({"salutation": "Hello"}))
+            .await
+            .output(),
+        "Hello before"
+    );
+
+    package.edit("src/function_app.ts", |source| {
+        source
+            .replace("helloWorld", "greetPerson")
+            .replace("before", "after")
+    });
+    let reply = eventually(
+        &router,
+        "greetPerson",
+        json!({"salutation": "Welcome"}),
+        Duration::from_secs(30),
+        |reply| reply.status == StatusCode::OK && reply.json()["output"] == "Welcome after",
+    )
+    .await;
+    assert_eq!(reply.output(), "Welcome after");
+    assert!(service.functions().contains(&"greetPerson".to_owned()));
+    assert!(!service.functions().contains(&"helloWorld".to_owned()));
+    assert!(
+        std::fs::read_to_string(package.path.join("src/types.ts"))
+            .unwrap()
+            .contains("'greetPerson'")
     );
     service.stop().await;
 }

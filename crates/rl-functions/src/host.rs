@@ -257,11 +257,27 @@ pub struct InputBinding {
     pub binding_type: String,
     /// `FabricItem` generic connections: the `AudienceType` member (`ADO`, `AzureAI`, …).
     pub audience_type: Option<String>,
+    /// A custom resource URI or application ID (newer workers use this instead of `audienceType`).
+    pub audience: Option<String>,
     /// The scope the UDF package asks the host to use for the audience, when it overrides it.
     pub audience_scope: Option<String>,
     /// `FabricItem` alias connections: the managed item's alias.
     pub alias: Option<String>,
     pub arg_name: Option<String>,
+}
+
+impl InputBinding {
+    fn token_request(&self) -> Option<crate::audience::TokenRequest> {
+        if let Some(resource) = &self.audience {
+            return crate::audience::TokenRequest::custom(resource);
+        }
+        let mut request: crate::audience::TokenRequest =
+            Audience::from_udf_name(self.audience_type.as_deref()?)?.into();
+        if let Some(scope) = &self.audience_scope {
+            request.scope.clone_from(scope);
+        }
+        Some(request)
+    }
 }
 
 impl RegisteredFunction {
@@ -282,7 +298,8 @@ impl RegisteredFunction {
     /// The generic `FabricItem` inputs: one per audience whose token `ctx.Tokens` exposes.
     pub fn audience_inputs(&self) -> impl Iterator<Item = &InputBinding> {
         self.inputs.iter().filter(|input| {
-            input.binding_type.eq_ignore_ascii_case("FabricItem") && input.audience_type.is_some()
+            input.binding_type.eq_ignore_ascii_case("FabricItem")
+                && (input.audience.is_some() || input.audience_type.is_some())
         })
     }
 
@@ -303,6 +320,21 @@ impl RegisteredFunction {
         audiences
     }
 
+    /// Valid declared token requests, including custom resources and built-in scope overrides.
+    pub fn token_requests(&self) -> Vec<crate::audience::TokenRequest> {
+        let mut requests = Vec::new();
+        for input in self.audience_inputs() {
+            if let Some(request) = input.token_request() {
+                if !requests.contains(&request) {
+                    requests.push(request);
+                }
+            } else {
+                warn_invalid_binding(&self.name, &input.name);
+            }
+        }
+        requests
+    }
+
     /// The [`HostInvocation::bindings`] that deliver `tokens` to `ctx.Tokens`: for each generic
     /// `FabricItem` input whose audience has a token, the binding data the Fabric host extension
     /// sends, `{"Endpoints": {"<Audience>": {"AccessToken": "<token>"}}}`. Audiences without a
@@ -311,25 +343,57 @@ impl RegisteredFunction {
         &self,
         tokens: impl IntoIterator<Item = (Audience, &'a str)>,
     ) -> Map<String, Value> {
-        let tokens: HashMap<Audience, &str> = tokens.into_iter().collect();
+        let tokens: HashMap<_, _> = tokens.into_iter().collect();
+        let tokens: Vec<_> = self
+            .audience_inputs()
+            .filter(|input| input.audience.is_none())
+            .filter_map(|input| {
+                let audience = Audience::from_udf_name(input.audience_type.as_deref()?)?;
+                Some((input.token_request()?, *tokens.get(&audience)?))
+            })
+            .collect();
+        self.request_token_bindings(tokens.iter().map(|(a, t)| (a, *t)))
+    }
+
+    /// Delivers minted tokens under the original registered binding name and worker token key.
+    pub fn request_token_bindings<'a>(
+        &self,
+        tokens: impl IntoIterator<Item = (&'a crate::audience::TokenRequest, &'a str)>,
+    ) -> Map<String, Value> {
+        let tokens: HashMap<_, &str> = tokens.into_iter().collect();
         let mut bindings = Map::new();
         for input in self.audience_inputs() {
-            let Some(audience_type) = input.audience_type.as_deref() else {
+            let Some(request) = input.token_request() else {
                 continue;
             };
-            let Some(token) = Audience::from_udf_name(audience_type).and_then(|a| tokens.get(&a))
-            else {
+            let Some(token) = tokens.get(&request) else {
                 continue;
             };
             let mut endpoint = Map::new();
             endpoint.insert("AccessToken".into(), Value::from(*token));
             let mut endpoints = Map::new();
-            endpoints.insert(audience_type.into(), Value::Object(endpoint));
+            endpoints.insert(request.key, Value::Object(endpoint));
             let mut data = Map::new();
             data.insert("Endpoints".into(), Value::Object(endpoints));
             bindings.insert(input.name.clone(), Value::Object(data));
         }
         bindings
+    }
+}
+
+fn warn_invalid_binding(function: &str, binding: &str) {
+    use std::{collections::BTreeSet, sync::Mutex};
+    static WARNED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+    if WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((function.into(), binding.into()))
+    {
+        tracing::warn!(
+            "function '{function}' binding '{binding}' has an invalid or unsupported token audience; \
+             no token will be requested. Use an AudienceType member or a custom application ID / \
+             https:// or api:// resource without credentials, query, fragment, wildcard or /.default."
+        );
     }
 }
 
@@ -622,6 +686,50 @@ mod tests {
                 "FabricItemInput2": {"Endpoints": {"AzureAI": {"AccessToken": "ai-token"}}}
             })
         );
+    }
+
+    #[test]
+    fn custom_and_builtin_tokens_use_the_registered_binding_names_and_keys() {
+        let mut function = tokens_function();
+        function.inputs.extend(
+            serde_json::from_value::<Vec<InputBinding>>(serde_json::json!([
+                {"name": "binding-hash-42", "type": "FabricItem",
+                 "audience": "https://apihub.azure.com", "argName": "__generic_custom_0"},
+                {"name": "invalid", "type": "FabricItem",
+                 "audience": "https://apihub.azure.com/.default", "audienceType": "Fabric"},
+                {"name": "not-fabric", "type": "queue",
+                 "audience": "api://not-a-function-token"}
+            ]))
+            .unwrap(),
+        );
+        function.inputs[1].audience_scope = Some("https://ai.azure.com/user_impersonation".into());
+        let requests = function.token_requests();
+        assert_eq!(
+            requests,
+            [
+                Audience::Ado.into(),
+                crate::audience::TokenRequest {
+                    key: "AzureAI".into(),
+                    scope: "https://ai.azure.com/user_impersonation".into(),
+                },
+                crate::audience::TokenRequest::custom("https://apihub.azure.com").unwrap(),
+            ]
+        );
+        let bindings =
+            function.request_token_bindings(requests.iter().map(|request| (request, "test-token")));
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(
+            bindings["binding-hash-42"],
+            serde_json::json!({
+                "Endpoints": {"https://apihub.azure.com": {"AccessToken": "test-token"}}
+            })
+        );
+        assert_eq!(
+            bindings["FabricItemInput1"]["Endpoints"]["ADO"]["AccessToken"],
+            "test-token"
+        );
+        assert!(!bindings.contains_key("invalid"));
+        assert!(!bindings.contains_key("__generic_custom_0"));
     }
 
     #[test]

@@ -125,16 +125,16 @@ async fn answer(service: &FunctionsService, name: &str, request: Request) -> Ans
 
     let tokens = tokens::mint(
         service.tokens.as_ref(),
-        &function.audiences(),
+        &function.token_requests(),
         name,
         &service.token_fetches,
     )
     .await;
     let mut invocation = HostInvocation::new(name, body);
-    invocation.bindings = function.token_bindings(
+    invocation.bindings = function.request_token_bindings(
         tokens
             .iter()
-            .map(|(audience, token)| (*audience, token.as_str())),
+            .map(|(audience, token)| (audience, token.as_str())),
     );
     invocation
         .headers

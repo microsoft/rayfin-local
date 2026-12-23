@@ -11,6 +11,8 @@ use rl_tokens::Audience;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::audience::TokenRequest;
+
 /// The type name of the context parameter (`RayfinContext<Schema, Audiences>`).
 const CONTEXT_TYPE_NAME: &str = "RayfinContext";
 
@@ -33,7 +35,7 @@ pub struct FunctionMetadata {
     /// The handler's parameters, in order.
     pub delegate_parameters: Vec<ParameterMetadata>,
     /// The audiences declared on the handler's `RayfinContext<Schema, Audiences>` annotation, as
-    /// `AudienceType` member names (`ADO`, `AzureAI`, ...). Absent only in files written by CLIs
+    /// `AudienceType` member names (`ADO`, `AzureAI`, ...) or custom resources. Absent in files written by CLIs
     /// older than 1.36.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_audiences: Option<Vec<String>>,
@@ -155,16 +157,24 @@ impl RuntimeMetadata {
 }
 
 impl FunctionMetadata {
-    /// The audiences this function gets tokens for: its `contextAudiences` that are
-    /// `AudienceType` members, matched exactly as the UDF package matches them. Other names are
-    /// skipped with a warning (once per function and name), since the package binds no token
-    /// for them either.
+    /// The built-in subset of this function's declared audiences.
     pub fn audiences(&self) -> Vec<Audience> {
+        self.token_requests()
+            .iter()
+            .filter_map(|request| Audience::from_udf_name(&request.key))
+            .collect()
+    }
+
+    /// Declared built-in and valid custom audiences, in declaration order.
+    /// The live host bindings, not metadata, own scope overrides and invocation binding names.
+    pub fn token_requests(&self) -> Vec<TokenRequest> {
         let mut audiences = Vec::new();
         for name in self.context_audiences.iter().flatten() {
             match Audience::UDF
                 .into_iter()
                 .find(|audience| audience.udf_name() == name)
+                .map(TokenRequest::from)
+                .or_else(|| TokenRequest::custom(name))
             {
                 Some(audience) if !audiences.contains(&audience) => audiences.push(audience),
                 Some(_) => {}
@@ -309,9 +319,10 @@ fn warn_unknown_audience(function: &str, audience: &str) {
         .insert((function.to_owned(), audience.to_owned()));
     if first {
         tracing::warn!(
-            "function `{function}`: `{audience}` in its RayfinContext annotation is not an \
-             AudienceType member, so it gets no token for it. Declare audiences literally, e.g. \
-             RayfinContext<Schema, AudienceType.Sql>."
+            "function `{function}` has an invalid or unsupported audience in its RayfinContext \
+             annotation, so it gets no token for it. Declare an AudienceType member or a custom \
+             application ID / https:// or api:// resource without credentials, query, fragment, \
+             wildcard or /.default."
         );
     }
 }
@@ -471,6 +482,30 @@ mod tests {
             document.function_names().collect::<Vec<_>>(),
             ["ask", "plain"]
         );
+    }
+
+    #[test]
+    fn metadata_recognizes_custom_resources_without_treating_them_as_builtin_names() {
+        let function = function(
+            "mixed",
+            Some(&[
+                "Fabric",
+                "https://apihub.azure.com",
+                "https://apihub.azure.com",
+                "api://contoso-api",
+                "https://contoso.example/.default",
+                "not-an-audience",
+            ]),
+        );
+        assert_eq!(
+            function.token_requests(),
+            [
+                Audience::Fabric.into(),
+                TokenRequest::custom("https://apihub.azure.com").unwrap(),
+                TokenRequest::custom("api://contoso-api").unwrap(),
+            ]
+        );
+        assert_eq!(function.audiences(), [Audience::Fabric]);
     }
 
     #[test]
