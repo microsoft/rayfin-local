@@ -36,6 +36,40 @@ It uses explicit auth adapters and service factories and pins the SDK and worker
 
 `-v` shows rayfin-local's debug logs, and `RUST_LOG` (for example `rl_graphql=trace`) replaces the default filters.
 
+### Functions frontend contracts
+
+When the app or its Functions package installs `@microsoft/rayfin-tools-common` with the
+`generateFunctionsContracts` export from `/_internal/services/functions/node`, Local calls it
+before the first build and each source rebuild. Common generates the frontend contracts and
+runtime metadata; Local does not invoke the Rayfin CLI or overwrite shared metadata with its
+legacy generator/validator.
+
+Shared mode serializes generation and the configured build command instead of starting
+`build:watch`. The default remains `npm run build`; Local does not automatically select
+`build:compile`. Only the latest successful requested build can reload the host, and another
+generator cannot replace its metadata while the host is loading.
+Successful startup also permits output-only reloads; output from a failed startup or rebuild
+does not become eligible until a successful rebuild.
+
+Watching is limited to Functions sources/output, app/Functions configuration directories,
+`rayfin/rayfin.yml` creation/changes and the nearest existing parents of common-reported inputs
+(including outside-app DTOs/configs and missing resolution candidates). Common reports these
+through `onInputs` before validation/writing, so watches refresh after failed generation as
+well as failed compilation. Relevant ancestor creation/removal lets missing imports recover
+without another Functions edit; unrelated sibling events are ignored. Local retains the last
+successful build's dependencies alongside the latest discovery while rebuilding, then drops
+obsolete recovery watches after success.
+
+Only generator-owned source/metadata inputs are excluded from change detection. Compiled JS
+requests a reload, not generation, so ordinary `dist/types.js` and `dist/src/types.js` modules
+both work regardless of compiler layout, without a self-triggered generation loop.
+
+Missing/older shared exports warn and retain legacy behavior. A broken installed module or
+failed generation instead fails the build with sanitized recovery guidance. Fix the source,
+configuration or app dependencies, then save an input to retry. Local makes no artifact
+rollback guarantee. Shared metadata schema compatibility is the installed worker's
+responsibility.
+
 ## Lint and format
 
 CI runs these on every push to `main` and every pull request, with Rust 1.96.0:

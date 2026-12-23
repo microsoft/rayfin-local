@@ -4,13 +4,17 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     process::ExitStatus,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use rl_node::{ManagedChild, ProcessSpec};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot},
     task::JoinHandle,
     time::Instant,
 };
@@ -18,7 +22,9 @@ use tokio::{
 use super::{
     BUILD_WATCH_SCRIPT, BuildConfig, BuildError, LABEL, Package, build, normalize, output_dirs_of,
 };
-use crate::metadata::{is_ignored_source_dir, is_package_config, is_typescript};
+use crate::metadata::{
+    contracts::path_forms, is_ignored_source_dir, is_package_config, is_typescript,
+};
 
 /// Changes closer together than this make one event.
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -36,12 +42,11 @@ pub enum WatchEvent {
     /// [`metadata::ensure_fresh`](crate::metadata::ensure_fresh), since the UDF package reads
     /// `runtimemetadata.json` when it starts.
     OutputChanged,
-    /// A TypeScript source, `package.json` or `tsconfig*.json` changed: `runtimemetadata.json`
-    /// may be stale.
+    /// A source or configuration changed: runtime metadata and frontend contracts may be stale.
     SourceChanged,
     /// The build command, run again after source changes ([`WatchMode::Rebuild`]), finished:
     /// `ok` when it succeeded.
-    Rebuilt { ok: bool },
+    Rebuilt { id: u64, ok: bool },
     /// `npm run build:watch` exited (with this status, when known), so the output is no longer
     /// recompiled.
     BuildWatchExited(Option<ExitStatus>),
@@ -52,8 +57,8 @@ pub enum WatchEvent {
 pub enum WatchMode {
     /// The package's `build:watch` script runs.
     Script,
-    /// The package has no `build:watch` script: the build command runs again when the sources
-    /// change.
+    /// No `build:watch` script, or shared contracts need generation before compilation:
+    /// the build command runs again when the sources change.
     Rebuild,
 }
 
@@ -62,7 +67,11 @@ pub struct FunctionsWatch {
     events: mpsc::Receiver<WatchEvent>,
     mode: WatchMode,
     output_dirs: Vec<PathBuf>,
-    _watcher: notify::RecommendedWatcher,
+    watcher: notify::RecommendedWatcher,
+    contracts: Option<crate::metadata::contracts::ContractsConfig>,
+    watched_dirs: Vec<(PathBuf, RecursiveMode)>,
+    reference_dirs: Vec<PathBuf>,
+    rebuild: Arc<RebuildState>,
     tasks: Vec<JoinHandle<()>>,
     script: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
@@ -71,12 +80,70 @@ impl FunctionsWatch {
     /// The next change. Bursts of changes make one event, about 300 ms after the last change
     /// (at most 2 s after the first).
     pub async fn next(&mut self) -> Option<WatchEvent> {
-        self.events.recv().await
+        let event = self.events.recv().await;
+        if matches!(event, Some(WatchEvent::Rebuilt { .. })) {
+            self.watch_references();
+        }
+        event
     }
 
     /// A change that is already waiting, if any.
     pub fn try_next(&mut self) -> Option<WatchEvent> {
-        self.events.try_recv().ok()
+        let event = self.events.try_recv().ok();
+        if matches!(event, Some(WatchEvent::Rebuilt { .. })) {
+            self.watch_references();
+        }
+        event
+    }
+
+    pub(crate) fn is_current_build(&self, id: u64) -> bool {
+        self.rebuild.requested.load(Ordering::SeqCst) == id
+    }
+
+    pub(crate) fn can_reload(&self) -> bool {
+        self.rebuild.can_reload()
+    }
+
+    /// Keep a later generator from replacing metadata while the host loads this build's JS.
+    pub(crate) fn reload_guard(&self) -> Option<OwnedMutexGuard<()>> {
+        let guard = Arc::clone(&self.rebuild.gate).try_lock_owned().ok()?;
+        self.can_reload().then_some(guard)
+    }
+
+    fn watch_references(&mut self) {
+        let inputs = self
+            .contracts
+            .as_ref()
+            .map(|config| config.inputs())
+            .unwrap_or_default();
+        let mut wanted = self.watched_dirs.clone();
+        let mut references = Vec::new();
+        for input in &inputs {
+            if let Some(parent) = input
+                .parent()
+                .and_then(|parent| parent.ancestors().find(|ancestor| ancestor.is_dir()))
+            {
+                let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_owned());
+                if is_watched(&wanted, &parent) {
+                    continue;
+                }
+                match self.watcher.watch(&parent, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        references.push(parent.clone());
+                        wanted.push((parent, RecursiveMode::NonRecursive));
+                    }
+                    Err(error) => {
+                        tracing::warn!("could not watch a Functions contract input: {error}")
+                    }
+                }
+            }
+        }
+        for old in &self.reference_dirs {
+            if !references.contains(old) {
+                let _ = self.watcher.unwatch(old);
+            }
+        }
+        self.reference_dirs = references;
     }
 
     pub fn mode(&self) -> WatchMode {
@@ -117,16 +184,24 @@ impl fmt::Debug for FunctionsWatch {
     }
 }
 
-/// Starts watching the functions package (after a [`build`](super::build)): `npm run
-/// build:watch` when the package has that script, else the build command whenever the sources
-/// change. Must be called within a Tokio runtime.
+/// Starts watching the functions package (after a successful [`build`](super::build)): `npm run
+/// build:watch` when the package has that script and no shared generator, else contract
+/// generation followed by the build command whenever inputs change. Must run within Tokio.
 pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
+    watch_after_build(config, true)
+}
+
+pub(crate) fn watch_after_build(
+    config: &BuildConfig,
+    built_ok: bool,
+) -> Result<FunctionsWatch, BuildError> {
     let root = normalize(
         &std::path::absolute(&config.functions_dir)
             .unwrap_or_else(|_| config.functions_dir.clone()),
     );
     let package = Package::read(&root)?;
-    let mode = if package.script(BUILD_WATCH_SCRIPT).is_some() {
+    // Contract generation must finish before the compiler sees a source edit.
+    let mode = if config.contracts.is_none() && package.script(BUILD_WATCH_SCRIPT).is_some() {
         WatchMode::Script
     } else {
         WatchMode::Rebuild
@@ -141,17 +216,47 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
     let src = root.join("src");
 
     let (changes, changes_rx) = mpsc::unbounded_channel();
-    let paths = WatchPaths::new(&root, &src, &output_dirs);
+    let mut paths = WatchPaths::new(&root, &src, &output_dirs);
+    let project_root = config
+        .contracts
+        .as_ref()
+        .map(|_| crate::metadata::contracts::project_root(&root));
+    let config_dirs: Vec<_> = project_root
+        .as_ref()
+        .map(|project| {
+            root.ancestors()
+                .take_while(|dir| dir.starts_with(project))
+                .map(Path::to_owned)
+                .chain(std::iter::once(project.join("rayfin")))
+                .filter(|dir| dir.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.config_dirs = config_dirs.iter().flat_map(|dir| path_forms(dir)).collect();
+    if config.contracts.is_none() {
+        paths.generated.clear();
+    }
+    paths.contracts = config.contracts.clone();
+    let rebuild_state = Arc::new(RebuildState::after_build(built_ok));
+    let changed_state = Arc::clone(&rebuild_state);
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
             Ok(event) if is_change(&event.kind) => {
                 for path in &event.paths {
                     let (output, source) = paths.classify(path);
+                    let source = source
+                        || (matches!(
+                            event.kind,
+                            EventKind::Create(_)
+                                | EventKind::Remove(_)
+                                | EventKind::Modify(ModifyKind::Name(_))
+                        ) && paths.is_dependency_ancestor(path));
                     if output {
                         let _ = changes.send(Change::Output);
                     }
                     if source {
-                        let _ = changes.send(Change::Source);
+                        let id = changed_state.requested.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = changes.send(Change::Source(id));
                     }
                 }
             }
@@ -175,6 +280,11 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
         add_watch(&mut watched, &src, RecursiveMode::Recursive);
     }
     add_watch(&mut watched, &root, RecursiveMode::NonRecursive);
+    if project_root.is_some() {
+        for dir in &config_dirs {
+            add_watch(&mut watched, dir, RecursiveMode::NonRecursive);
+        }
+    }
     for (dir, mode) in &watched {
         watcher
             .watch(dir, *mode)
@@ -209,6 +319,7 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
             config,
             requests_rx,
             events_tx.clone(),
+            Arc::clone(&rebuild_state),
         )));
         requests
     });
@@ -223,26 +334,64 @@ pub fn watch(config: &BuildConfig) -> Result<FunctionsWatch, BuildError> {
         (stop, supervisor)
     });
 
-    Ok(FunctionsWatch {
+    let mut watch = FunctionsWatch {
         events,
         mode,
         output_dirs,
-        _watcher: watcher,
+        watcher,
+        contracts: config.contracts.clone(),
+        watched_dirs: watched,
+        reference_dirs: Vec::new(),
+        rebuild: rebuild_state,
         tasks,
         script,
-    })
+    };
+    watch.watch_references();
+    Ok(watch)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
     Output,
-    Source,
+    Source(u64),
+}
+
+#[derive(Default)]
+struct RebuildState {
+    requested: AtomicU64,
+    successful: AtomicU64,
+    gate: Arc<Mutex<()>>,
+}
+
+impl RebuildState {
+    fn after_build(ok: bool) -> Self {
+        Self {
+            requested: AtomicU64::new(1),
+            successful: AtomicU64::new(u64::from(ok)),
+            ..Self::default()
+        }
+    }
+
+    fn can_reload(&self) -> bool {
+        let requested = self.requested.load(Ordering::SeqCst);
+        requested != 0 && self.successful.load(Ordering::SeqCst) == requested
+    }
 }
 
 fn add_watch(watched: &mut Vec<(PathBuf, RecursiveMode)>, dir: &Path, mode: RecursiveMode) {
-    if !watched.iter().any(|(existing, _)| existing == dir) {
+    if !is_watched(watched, dir) {
         watched.push((dir.to_owned(), mode));
     }
+}
+
+fn is_watched(watched: &[(PathBuf, RecursiveMode)], dir: &Path) -> bool {
+    path_forms(dir).iter().any(|dir| {
+        watched.iter().any(|(existing, mode)| {
+            path_forms(existing).iter().any(|existing| {
+                existing == dir || (*mode == RecursiveMode::Recursive && dir.starts_with(existing))
+            })
+        })
+    })
 }
 
 /// Content changes; reads (`Access`) and attribute updates are not.
@@ -256,6 +405,9 @@ fn is_change(kind: &EventKind) -> bool {
 /// The watched folders, each as configured and canonicalized (macOS reports real paths).
 #[derive(Clone)]
 struct WatchPaths {
+    config_dirs: Vec<PathBuf>,
+    contracts: Option<crate::metadata::contracts::ContractsConfig>,
+    generated: Vec<PathBuf>,
     roots: Vec<PathBuf>,
     srcs: Vec<PathBuf>,
     /// Output folders, and whether their subfolders count.
@@ -264,23 +416,27 @@ struct WatchPaths {
 
 impl WatchPaths {
     fn new(root: &Path, src: &Path, output_dirs: &[PathBuf]) -> Self {
-        let forms = |path: &Path| {
-            let mut forms = vec![path.to_owned()];
-            if let Ok(canonical) = fs::canonicalize(path)
-                && canonical != path
-            {
-                forms.push(canonical);
-            }
-            forms
-        };
         Self {
-            roots: forms(root),
-            srcs: forms(src),
+            config_dirs: Vec::new(),
+            contracts: None,
+            generated: path_forms(src)
+                .into_iter()
+                .flat_map(|src| [src.join("types.ts"), src.join("secrets.generated.ts")])
+                .chain(
+                    path_forms(root)
+                        .into_iter()
+                        .map(|root| root.join("runtimemetadata.json")),
+                )
+                .collect(),
+            roots: path_forms(root),
+            srcs: path_forms(src),
             outputs: output_dirs
                 .iter()
                 .flat_map(|dir| {
                     let recursive = dir != root;
-                    forms(dir).into_iter().map(move |form| (form, recursive))
+                    path_forms(dir)
+                        .into_iter()
+                        .map(move |form| (form, recursive))
                 })
                 .collect(),
         }
@@ -288,6 +444,9 @@ impl WatchPaths {
 
     /// Whether a changed path is compiled output, and whether it is an input of the metadata.
     fn classify(&self, path: &Path) -> (bool, bool) {
+        if self.generated.iter().any(|generated| generated == path) {
+            return (false, false);
+        }
         // An output folder's own events are not output (see below), even once it is gone: the
         // files in it report their removal themselves.
         let in_output = self.outputs.iter().any(|(dir, recursive)| {
@@ -311,7 +470,16 @@ impl WatchPaths {
         // files in it report their changes themselves.
         let output = in_output && !typescript_source && !is_ignored_output(path) && !path.is_dir();
         // Declarations emitted next to the sources are output, not sources.
-        let source = (typescript_source && !(in_output && is_declaration(path)))
+        let contract_input = path.parent().is_some_and(|parent| {
+            self.config_dirs.iter().any(|dir| dir == parent)
+                && (is_package_config(&file_name(path)) || file_name(path) == "rayfin.yml")
+        });
+        let source = self
+            .contracts
+            .as_ref()
+            .is_some_and(|config| config.inputs().iter().any(|input| input == path))
+            || contract_input
+            || (typescript_source && !(in_output && is_declaration(path)))
             || (path
                 .parent()
                 .is_some_and(|parent| self.roots.iter().any(|root| root == parent))
@@ -319,6 +487,12 @@ impl WatchPaths {
                     .file_name()
                     .is_some_and(|name| is_package_config(&name.to_string_lossy())));
         (output, source)
+    }
+
+    fn is_dependency_ancestor(&self, path: &Path) -> bool {
+        self.contracts
+            .as_ref()
+            .is_some_and(|config| config.inputs().iter().any(|input| input.starts_with(path)))
     }
 }
 
@@ -338,7 +512,10 @@ fn is_declaration(path: &Path) -> bool {
 /// Build artifacts that do not change what runs: build info, source maps and declarations.
 fn is_ignored_output(path: &Path) -> bool {
     let name = file_name(path);
-    name.ends_with(".tsbuildinfo") || name.ends_with(".map") || is_declaration(path)
+    name.ends_with(".tsbuildinfo")
+        || name.ends_with(".map")
+        || name.ends_with(".tmp")
+        || is_declaration(path)
 }
 
 /// Changes of one kind not yet reported.
@@ -381,16 +558,20 @@ impl Pending {
 async fn debounce(
     mut changes: mpsc::UnboundedReceiver<Change>,
     events: mpsc::Sender<WatchEvent>,
-    rebuild: Option<mpsc::UnboundedSender<()>>,
+    rebuild: Option<mpsc::UnboundedSender<u64>>,
 ) {
     let mut output: Option<Pending> = None;
     let mut source: Option<Pending> = None;
+    let mut revision = 0;
     loop {
         let due = output.into_iter().chain(source).map(Pending::due).min();
         tokio::select! {
             change = changes.recv() => match change {
                 Some(Change::Output) => Pending::record(&mut output),
-                Some(Change::Source) => Pending::record(&mut source),
+                Some(Change::Source(id)) => {
+                    revision = revision.max(id);
+                    Pending::record(&mut source);
+                },
                 None => return,
             },
             () = sleep_until(due) => {
@@ -399,7 +580,7 @@ async fn debounce(
                     // A full channel already holds this notification.
                     let _ = events.try_send(WatchEvent::SourceChanged);
                     if let Some(rebuild) = &rebuild {
-                        let _ = rebuild.send(());
+                        let _ = rebuild.send(revision);
                     }
                 }
                 if Pending::take_due(&mut output, now) {
@@ -420,11 +601,15 @@ async fn sleep_until(deadline: Option<Instant>) {
 /// Runs the build once per batch of requests, never two at a time, and reports each outcome.
 async fn rebuild_on_request(
     config: BuildConfig,
-    mut requests: mpsc::UnboundedReceiver<()>,
+    mut requests: mpsc::UnboundedReceiver<u64>,
     events: mpsc::Sender<WatchEvent>,
+    state: Arc<RebuildState>,
 ) {
-    while requests.recv().await.is_some() {
-        while requests.try_recv().is_ok() {}
+    while let Some(mut id) = requests.recv().await {
+        while let Ok(next) = requests.try_recv() {
+            id = id.max(next);
+        }
+        let _guard = state.gate.lock().await;
         let ok = match build(&config).await {
             Ok(()) => true,
             Err(error) => {
@@ -432,7 +617,11 @@ async fn rebuild_on_request(
                 false
             }
         };
-        let _ = events.send(WatchEvent::Rebuilt { ok }).await;
+        state
+            .successful
+            .store(if ok { id } else { 0 }, Ordering::SeqCst);
+        drop(_guard);
+        let _ = events.send(WatchEvent::Rebuilt { id, ok }).await;
     }
 }
 
@@ -484,6 +673,14 @@ mod tests {
             ("dist/src/function_app.d.ts", (false, false)),
             ("dist/tsconfig.tsbuildinfo", (false, false)),
             ("src/function_app.ts", (false, true)),
+            ("src/types.ts", (false, false)),
+            ("src/secrets.generated.ts", (false, false)),
+            ("dist/types.js", (true, false)),
+            ("dist/secrets.generated.js", (true, false)),
+            ("dist/src/types.js", (true, false)),
+            ("dist/src/secrets.generated.js", (true, false)),
+            ("dist/src/domain/types.js", (true, false)),
+            ("dist/src/domain/secrets.generated.js", (true, false)),
             ("src/nested/extra.mts", (false, true)),
             ("src/notes.md", (false, false)),
             ("src/node_modules/x/index.ts", (false, false)),
@@ -513,15 +710,226 @@ mod tests {
         assert_eq!(classify(&flat, "lib/helper.js"), (false, false));
     }
 
+    #[test]
+    fn shared_contracts_watch_app_types_configs_and_secret_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let root = project.join("rayfin").join("functions");
+        let src = root.join("src");
+        let mut paths = WatchPaths::new(&root, &src, &[root.join("dist")]);
+        paths.config_dirs = [project.to_owned(), project.join("rayfin")]
+            .iter()
+            .flat_map(|dir| path_forms(dir))
+            .collect();
+        for relative in [
+            "rayfin/functions/src/input.ts",
+            "rayfin/functions/src/secrets.d.ts",
+            "tsconfig.base.json",
+            "rayfin/rayfin.yml",
+        ] {
+            assert_eq!(
+                paths.classify(&project.join(relative)),
+                (false, true),
+                "{relative}"
+            );
+        }
+        for relative in [
+            "node_modules/package/index.ts",
+            ".rayfin-local/cache/helper.ts",
+            "rayfin/functions/src/types.ts",
+            "rayfin/functions/src/secrets.generated.ts",
+            "rayfin/functions/runtimemetadata.json",
+            "rayfin/.env",
+            "frontend/client.ts",
+            "frontend/tsconfig.json",
+        ] {
+            assert_eq!(
+                paths.classify(&project.join(relative)),
+                (false, false),
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_output_keeps_ordinary_types_and_secrets_modules() {
+        let root = Path::new("functions");
+        let mut paths = WatchPaths::new(root, &root.join("src"), &[root.join("dist")]);
+        paths.generated.clear();
+        for file in [
+            "types.js",
+            "secrets.generated.js",
+            "src/domain/types.js",
+            "src/domain/secrets.generated.js",
+        ] {
+            assert_eq!(paths.classify(&root.join("dist").join(file)), (true, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn output_only_reload_uses_the_actual_startup_build_result() {
+        for built_ok in [true, false] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            fs::create_dir(dir.path().join("dist")).unwrap();
+            fs::write(
+                dir.path().join("package.json"),
+                r#"{"main":"dist/index.js"}"#,
+            )
+            .unwrap();
+            let output = dir.path().join("dist/index.js");
+            fs::write(&output, "export {};").unwrap();
+            let mut watch = watch_after_build(&BuildConfig::new(dir.path()), built_ok).unwrap();
+            fs::write(output, "export const changed = true;").unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(10), watch.next())
+                    .await
+                    .unwrap(),
+                Some(WatchEvent::OutputChanged)
+            );
+            assert_eq!(watch.reload_guard().is_some(), built_ok);
+            watch.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_rebuild_batches_cannot_reload_stale_or_failed_output() {
+        if let Err(error) = rl_node::NodeRuntime::discover().await {
+            rl_test_support::skip(format_args!("{error}"));
+            return;
+        }
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        fs::write(
+            dir.path().join("build.mjs"),
+            r#"
+import fs from 'node:fs';
+const n = fs.existsSync('count') ? Number(fs.readFileSync('count', 'utf8')) + 1 : 1;
+fs.writeFileSync('count', String(n));
+console.log(`started ${n}`);
+const timer = setInterval(() => {
+    if (!fs.existsSync(`release-${n}`)) return;
+    clearInterval(timer);
+    process.exit(fs.existsSync(`fail-${n}`) ? 1 : 0);
+}, 10);
+"#,
+        )
+        .unwrap();
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let mut config = BuildConfig::new(dir.path());
+        config.build_command = Some("node build.mjs".into());
+        config.sink = Arc::new(move |_, _, line| {
+            if line.starts_with("started ") {
+                let _ = started_tx.send(line.to_owned());
+            }
+        });
+        let state = Arc::new(RebuildState::default());
+        let (requests, requests_rx) = mpsc::unbounded_channel();
+        let (events_tx, mut events) = mpsc::channel(16);
+        let task = tokio::spawn(rebuild_on_request(
+            config,
+            requests_rx,
+            events_tx,
+            Arc::clone(&state),
+        ));
+        let request = |id| {
+            state.requested.store(id, Ordering::SeqCst);
+            requests.send(id).unwrap();
+        };
+        let release = |n| fs::write(dir.path().join(format!("release-{n}")), "").unwrap();
+
+        request(1);
+        assert_eq!(
+            timeout(Duration::from_secs(10), started.recv())
+                .await
+                .unwrap(),
+            Some("started 1".into())
+        );
+        request(2);
+        request(3);
+        release(1);
+        assert_eq!(
+            timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap(),
+            Some(WatchEvent::Rebuilt { id: 1, ok: true })
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(10), started.recv())
+                .await
+                .unwrap(),
+            Some("started 2".into())
+        );
+        assert!(
+            !state.can_reload(),
+            "A completed while B's batch is building"
+        );
+        assert!(Arc::clone(&state.gate).try_lock_owned().is_err());
+        assert!(started.try_recv().is_err(), "builds must be serialized");
+        fs::write(dir.path().join("fail-2"), "").unwrap();
+        release(2);
+        assert_eq!(
+            timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap(),
+            Some(WatchEvent::Rebuilt { id: 3, ok: false })
+        );
+        assert!(
+            !state.can_reload(),
+            "failed compilation may have emitted JS"
+        );
+
+        request(4);
+        assert_eq!(
+            timeout(Duration::from_secs(10), started.recv())
+                .await
+                .unwrap(),
+            Some("started 3".into())
+        );
+        release(3);
+        assert_eq!(
+            timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap(),
+            Some(WatchEvent::Rebuilt { id: 4, ok: true })
+        );
+        assert!(state.can_reload());
+        let loading_host = state.gate.lock().await;
+        request(5);
+        assert!(
+            !state.can_reload(),
+            "a save invalidates even a settled success"
+        );
+        assert!(started.try_recv().is_err());
+        drop(loading_host);
+        assert_eq!(
+            timeout(Duration::from_secs(10), started.recv())
+                .await
+                .unwrap(),
+            Some("started 4".into())
+        );
+        release(4);
+        assert_eq!(
+            timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap(),
+            Some(WatchEvent::Rebuilt { id: 5, ok: true })
+        );
+        assert!(state.can_reload());
+        drop(requests);
+        timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn bursts_become_one_event_per_kind() {
         let (changes, changes_rx) = mpsc::unbounded_channel();
         let (events_tx, mut events) = mpsc::channel(16);
         let (rebuild, mut rebuilds) = mpsc::unbounded_channel();
         let task = tokio::spawn(debounce(changes_rx, events_tx, Some(rebuild)));
-        for _ in 0..5 {
+        for id in 1..=5 {
             changes.send(Change::Output).unwrap();
-            changes.send(Change::Source).unwrap();
+            changes.send(Change::Source(id)).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let mut received = Vec::new();
@@ -541,7 +949,7 @@ mod tests {
             timeout(DEBOUNCE * 2, events.recv()).await.is_err(),
             "one event per burst"
         );
-        assert_eq!(rebuilds.try_recv(), Ok(()));
+        assert_eq!(rebuilds.try_recv(), Ok(5));
         assert!(rebuilds.try_recv().is_err());
 
         drop(changes);

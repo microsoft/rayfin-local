@@ -2,9 +2,10 @@
 //!
 //! As `rayfin dev` does: one build with `services.functions.buildCommand` (default
 //! `npm run build`) in the functions directory, then `npm run build:watch` when the package has
-//! that script. rayfin-local also watches the compiled output, to restart the function host, and
-//! the sources, to refresh `runtimemetadata.json`. A package without `build:watch` is rebuilt
-//! with the build command when its sources change.
+//! that script. Apps with the shared contract generator instead generate contracts before every
+//! build through this same watcher. rayfin-local watches compiled output to restart the host,
+//! and source changes to refresh metadata and contracts. A package without `build:watch` is
+//! likewise rebuilt with the build command when its sources change.
 
 mod package;
 mod watch;
@@ -18,6 +19,7 @@ use std::{
 use rl_node::{LineSink, NodeError, ProcessSpec};
 
 use self::package::Package;
+pub(crate) use self::watch::watch_after_build;
 pub use self::watch::{FunctionsWatch, WatchEvent, WatchMode, watch};
 
 /// The build command when `rayfin.yml` sets no `services.functions.buildCommand`.
@@ -37,6 +39,8 @@ pub struct BuildConfig {
     pub build_command: Option<String>,
     /// Where build output goes, line by line, labelled `build`.
     pub sink: LineSink,
+    /// Generate frontend contracts and metadata before compiling, using app dependencies.
+    pub contracts: Option<crate::metadata::contracts::ContractsConfig>,
 }
 
 impl BuildConfig {
@@ -46,6 +50,7 @@ impl BuildConfig {
             functions_dir: functions_dir.into(),
             build_command: None,
             sink: rl_node::default_sink(),
+            contracts: None,
         }
     }
 
@@ -71,6 +76,8 @@ impl fmt::Debug for BuildConfig {
 /// Building or watching the functions package failed.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
+    #[error(transparent)]
+    Contracts(#[from] crate::metadata::MetadataError),
     #[error(
         "functions build failed: `{command}` ended with {status} in {}. Fix the errors above or \
          run `{command}` in {}.",
@@ -146,6 +153,11 @@ pub enum BuildError {
 /// Runs the build command in the functions directory with the platform shell, streaming its
 /// output to the config's sink.
 pub async fn build(config: &BuildConfig) -> Result<(), BuildError> {
+    if let Some(contracts) = &config.contracts {
+        contracts
+            .generate(&config.functions_dir, config.sink.clone())
+            .await?;
+    }
     let command = config.command();
     let dir = &config.functions_dir;
     tracing::info!("building the functions: `{command}` in {}", dir.display());
@@ -163,7 +175,11 @@ pub async fn build(config: &BuildConfig) -> Result<(), BuildError> {
                 dir: dir.clone(),
                 source,
             },
-        })
+        })?;
+    if let Some(contracts) = &config.contracts {
+        contracts.built();
+    }
+    Ok(())
 }
 
 /// The compiled entry point: `main` of the functions' `package.json`, which must exist.
@@ -241,6 +257,7 @@ mod tests {
             functions_dir: "fns".into(),
             build_command: None,
             sink: Arc::new(|_, _, _| {}),
+            contracts: None,
         };
         assert_eq!(config.command(), "npm run build");
         config.build_command = Some("  ".into());

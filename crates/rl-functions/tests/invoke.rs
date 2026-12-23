@@ -663,6 +663,122 @@ async fn rebuilt_functions_are_reloaded() {
 }
 
 #[tokio::test]
+async fn shared_contracts_reload_without_legacy_metadata_validation() {
+    let package = PackageCopy::of(fixture());
+    package.edit("tsconfig.json", |text| {
+        text.replace("\"rootDir\": \".\"", "\"rootDir\": \"src\"")
+    });
+    package.edit("package.json", |text| {
+        text.replace("dist/src/function_app.js", "dist/function_app.js")
+    });
+    std::fs::create_dir_all(package.path.join("src/src")).unwrap();
+    std::fs::write(
+        package.path.join("src/src/types.ts"),
+        "export const message = 'before';",
+    )
+    .unwrap();
+    let modules = package.path.join("node_modules");
+    #[cfg(windows)]
+    std::fs::remove_dir(&modules).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for name in [".bin", "@azure", "@types", "typescript"] {
+        let target = fixture().join("node_modules").join(name);
+        if target.is_dir() {
+            link_dir(&target, &modules.join(name));
+        }
+    }
+    let generator = modules.join("@microsoft/rayfin-tools-common");
+    std::fs::create_dir_all(&generator).unwrap();
+    std::fs::write(
+        generator.join("package.json"),
+        r#"{"type":"module","exports":{"./_internal/services/functions/node":"./generator.mjs"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        generator.join("generator.mjs"),
+        r#"
+import fs from 'node:fs/promises';
+import path from 'node:path';
+export async function generateFunctionsContracts(dir) {
+    const source = await fs.readFile(path.join(dir, 'src/function_app.ts'), 'utf8');
+    const name = source.match(/app\.http\('([^']+)'/)[1];
+    await fs.writeFile(path.join(dir, 'src/types.ts'), `export type FunctionName = '${name}';`);
+    await fs.writeFile(path.join(dir, 'src/secrets.generated.ts'), 'export {};');
+    await fs.writeFile(path.join(dir, 'runtimemetadata.json'), JSON.stringify({
+        schemaVersion: '4.0',
+        functions: [{ functionName: name, delegateParameters: [], contextAudiences: [], capabilities: [] }],
+    }));
+    return { inputs: [path.join(dir, 'src/function_app.ts')], artifacts: [] };
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.path.join("src/function_app.ts"),
+        r#"
+import { app } from '@azure/functions';
+import { message } from './src/types.js';
+app.http('helloWorld', {
+    methods: ['POST'],
+    handler: async request => {
+        const { salutation } = await request.json() as { salutation: string };
+        return { jsonBody: { status: 'Succeeded', output: `${salutation} ${message}` } };
+    },
+});
+"#,
+    )
+    .unwrap();
+    let service = start(package.config().await, Arc::default()).await;
+    let router = service.router();
+    assert_eq!(
+        invoke(&router, "helloWorld", json!({"salutation": "Hello"}))
+            .await
+            .output(),
+        "Hello before"
+    );
+
+    // rootDir: src emits this ordinary module to the old guessed generated-contract path.
+    // No source rebuild has occurred yet: startup success must permit this output-only reload.
+    package.edit("dist/src/types.js", |text| {
+        text.replace("before", "output-only")
+    });
+    let reply = eventually(
+        &router,
+        "helloWorld",
+        json!({"salutation": "Hello"}),
+        Duration::from_secs(30),
+        |reply| reply.status == StatusCode::OK && reply.json()["output"] == "Hello output-only",
+    )
+    .await;
+    assert_eq!(reply.output(), "Hello output-only");
+    package.edit("src/function_app.ts", |source| {
+        source.replace("helloWorld", "greetPerson")
+    });
+    package.edit("src/src/types.ts", |source| {
+        source.replace("before", "after")
+    });
+    let reply = eventually(
+        &router,
+        "greetPerson",
+        json!({"salutation": "Welcome"}),
+        Duration::from_secs(30),
+        |reply| reply.status == StatusCode::OK && reply.json()["output"] == "Welcome after",
+    )
+    .await;
+    assert_eq!(reply.output(), "Welcome after");
+    assert!(service.functions().contains(&"greetPerson".to_owned()));
+    assert!(!service.functions().contains(&"helloWorld".to_owned()));
+    assert!(
+        std::fs::read_to_string(package.path.join("src/types.ts"))
+            .unwrap()
+            .contains("'greetPerson'")
+    );
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn a_broken_build_answers_503_until_it_is_fixed() {
     let package = PackageCopy::of(fixture());
     package.edit("tsconfig.json", |config| {

@@ -66,6 +66,8 @@ pub struct FunctionsService {
     compile_failure: Mutex<Option<(String, Vec<String>)>>,
     /// The command line of the build, for messages.
     build_command: String,
+    /// Shared contracts were selected at startup; never overwrite their metadata with legacy output.
+    contracts: bool,
 }
 
 struct WatchTask {
@@ -111,15 +113,29 @@ impl FunctionsService {
         let reporter = Reporter::new(config.on_state.clone());
         let compiler = Arc::new(Mutex::new(CompilerOutput::default()));
         let (milestones, mut milestones_rx) = mpsc::unbounded_channel();
+        let contracts = metadata::contracts::ContractsConfig::new(
+            config.node.clone(),
+            config.cache_dir.clone(),
+        );
+        let contracts = match contracts
+            .available(&config.functions_dir, config.sink.clone())
+            .await
+        {
+            Ok(false) => None,
+            // A broken installed generator is not permission to fall back to stale contracts.
+            Ok(true) | Err(_) => Some(contracts),
+        };
         let build = BuildConfig {
             functions_dir: config.functions_dir.clone(),
             build_command: config.build_command.clone(),
             sink: compiler_sink(config.sink.clone(), Arc::clone(&compiler), milestones),
+            contracts,
         };
 
         reporter.report(FunctionsState::Building);
         let mut unavailable = None;
         let built = builder::build(&build).await;
+        let built_ok = built.is_ok();
         let mut errors = Vec::new();
         while let Ok(milestone) = milestones_rx.try_recv() {
             if let Milestone::Finished { errors: found, .. } = milestone {
@@ -128,7 +144,8 @@ impl FunctionsService {
         }
         errors.extend(lock(&compiler).take());
         match built {
-            Ok(()) => refresh_metadata(&config).await,
+            Ok(()) if build.contracts.is_none() => refresh_metadata(&config).await,
+            Ok(()) => {}
             Err(error) => {
                 tracing::error!("{error}");
                 unavailable = Some(error.to_string());
@@ -157,6 +174,7 @@ impl FunctionsService {
         let service = Arc::new(Self {
             manager: HostManager::with_options(host_config, manager_options(&config)),
             build_command: build.command().to_owned(),
+            contracts: build.contracts.is_some(),
             config,
             api_url,
             secrets: Mutex::new(secrets),
@@ -184,7 +202,7 @@ impl FunctionsService {
                 service.report_loaded(&loaded);
             }
         }
-        match builder::watch(&build) {
+        match builder::watch_after_build(&build, built_ok) {
             Ok(watch) => {
                 let (stop, stop_rx) = oneshot::channel();
                 let handle = tokio::spawn(watch_loop(
@@ -281,7 +299,11 @@ impl FunctionsService {
     /// no entry point. `report`: tell the observer the outcome (not while a compilation that
     /// will report it runs).
     async fn reload(&self, report: bool) {
-        refresh_metadata(&self.config).await;
+        // Shared metadata belongs to the installed worker, which can support newer schemas
+        // than the legacy SDK 1.36/2.0 metadata reader.
+        if !self.contracts {
+            refresh_metadata(&self.config).await;
+        }
         let entry = match builder::entry_point(&self.config.functions_dir) {
             Ok(entry) => entry,
             Err(error) => {
@@ -429,6 +451,7 @@ async fn watch_loop(
     let mut compiling = false;
     // Whether output was loaded while the compilation ran.
     let mut reloaded = false;
+    let mut contract_output = false;
     let mut settle_at: Option<Instant> = None;
     loop {
         // Milestones first: a compilation prints its outcome before its output settles.
@@ -445,6 +468,13 @@ async fn watch_loop(
         match next {
             Next::Watch(None) => break,
             Next::Watch(Some(WatchEvent::OutputChanged)) => {
+                if service.contracts {
+                    contract_output = true;
+                    if !compiling && watch.can_reload() {
+                        settle_at = Some(Instant::now() + SETTLE);
+                    }
+                    continue;
+                }
                 service.reload(!compiling).await;
                 if compiling {
                     reloaded = true;
@@ -457,18 +487,29 @@ async fn watch_loop(
             Next::Watch(Some(WatchEvent::SourceChanged)) => {
                 if rebuilds {
                     (compiling, reloaded, settle_at) = (true, false, None);
+                    contract_output = false;
                     service.reporter.report(FunctionsState::Building);
                 }
-                refresh_metadata(&service.config).await;
+                if !service.contracts {
+                    refresh_metadata(&service.config).await;
+                }
             }
-            Next::Watch(Some(WatchEvent::Rebuilt { ok })) => {
+            Next::Watch(Some(WatchEvent::Rebuilt { id, ok })) => {
+                if service.contracts && !watch.is_current_build(id) {
+                    rebuild_errors.clear();
+                    lock(&service.compiler).take();
+                    continue;
+                }
                 compiling = false;
                 let mut errors = std::mem::take(&mut rebuild_errors);
                 errors.extend(lock(&service.compiler).take());
                 if ok {
                     service.compiled();
+                    // A context/audience change can alter worker metadata without emitted JS.
+                    contract_output |= service.contracts;
                     settle_at = settle(&service, std::mem::take(&mut reloaded), true).await;
                 } else {
+                    contract_output = false;
                     settle_at = None;
                     let message = format!(
                         "functions build failed: `{}` failed in {}",
@@ -494,6 +535,7 @@ async fn watch_loop(
             Next::Milestone(Milestone::Finished { errors, .. }) if rebuilds => {
                 rebuild_errors.extend(errors);
             }
+            Next::Milestone(Milestone::Started { .. }) if service.contracts && rebuilds => {}
             Next::Milestone(Milestone::Started { announce }) => {
                 (compiling, reloaded, settle_at) = (true, false, None);
                 if announce {
@@ -528,7 +570,13 @@ async fn watch_loop(
             }
             Next::Settled => {
                 (compiling, reloaded, settle_at) = (false, false, None);
-                service.settled().await;
+                if std::mem::take(&mut contract_output) {
+                    if let Some(_guard) = watch.reload_guard() {
+                        service.reload(true).await;
+                    }
+                } else {
+                    service.settled().await;
+                }
             }
         }
     }

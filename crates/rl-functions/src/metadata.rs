@@ -14,6 +14,7 @@
 //! or schema 3.0 (context parameters typed `RayfinContext`, plus `capabilities`) as CLI 2.0.0
 //! writes it.
 
+pub mod contracts;
 mod model;
 
 use std::{
